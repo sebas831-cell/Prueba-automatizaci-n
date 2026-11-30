@@ -61,7 +61,7 @@ header[data-testid="stHeader"]{background:transparent}
   box-shadow:0 10px 30px -12px rgba(20,83,45,.55)}
 .hero h1{margin:0;color:#fff;font-size:30px;font-weight:800;letter-spacing:-.6px;line-height:1.15}
 .hero p{margin:8px 0 0;color:#D6F5E2;font-size:14px;font-weight:500}
-.hero .upd{position:absolute;top:22px;right:28px;text-align:right;font-size:11.5px;line-height:1.55;
+.hero .upd{position:absolute;bottom:22px;right:28px;text-align:right;font-size:11.5px;line-height:1.55;
   color:#D6F5E2;font-weight:600;padding:8px 12px;border-radius:12px;
   background:rgba(0,0,0,.16);border:1px solid rgba(255,255,255,.16)}
 .hero .upd b{color:#fff;font-weight:800}
@@ -499,7 +499,6 @@ with c_dona:
                     st.rerun()
         else:
             st.plotly_chart(fig_av, use_container_width=True, key='v6_dona_visual')
-            st.caption('Para activar el clic directamente en el círculo, instala: pip install streamlit-plotly-events')
         # Botones con el nombre de cada unidad (respaldo fiable al clic en el gráfico)
         bcols=st.columns(len(unidades_av))
         for col,(cod,nombre,pct) in zip(bcols,unidades_av):
