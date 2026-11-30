@@ -5,12 +5,15 @@ coordenadas_distritos.xlsx (en el repositorio).
 Todo el tema visual está incluido en este mismo archivo.
 """
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 import os
 import re
 import time
 import base64
 import hashlib
+import json
+import shutil
 import unicodedata
 import requests
 import numpy as np
@@ -58,6 +61,12 @@ header[data-testid="stHeader"]{background:transparent}
   box-shadow:0 10px 30px -12px rgba(20,83,45,.55)}
 .hero h1{margin:0;color:#fff;font-size:30px;font-weight:800;letter-spacing:-.6px;line-height:1.15}
 .hero p{margin:8px 0 0;color:#D6F5E2;font-size:14px;font-weight:500}
+.hero .upd{position:absolute;top:22px;right:28px;text-align:right;font-size:11.5px;line-height:1.55;
+  color:#D6F5E2;font-weight:600;padding:8px 12px;border-radius:12px;
+  background:rgba(0,0,0,.16);border:1px solid rgba(255,255,255,.16)}
+.hero .upd b{color:#fff;font-weight:800}
+.hero .upd .ok{color:#86EFAC}.hero .upd .pend{color:#FDE68A}
+@media (max-width:900px){.hero .upd{position:static;text-align:left;margin-top:14px;display:inline-block}}
 .hero .chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
 .hero .chip{padding:5px 12px;border-radius:999px;font-size:12px;font-weight:700;
   background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.22)}
@@ -122,12 +131,13 @@ def estilizar(fig):
     return fig
 
 
-def hero(titulo, subtitulo, chips=()):
-    """Cabecera principal con etiquetas opcionales."""
+def hero(titulo, subtitulo, chips=(), derecha=""):
+    """Cabecera principal con etiquetas opcionales y un recuadro pequeño a la derecha."""
     c = "".join(f'<span class="chip">{x}</span>' for x in chips)
     st.markdown(
         f'<div class="hero"><h1>{titulo}</h1><p>{subtitulo}</p>'
-        + (f'<div class="chips">{c}</div>' if c else "") + "</div>",
+        + (f'<div class="chips">{c}</div>' if c else "")
+        + (f'<div class="upd">{derecha}</div>' if derecha else "") + "</div>",
         unsafe_allow_html=True)
 
 st.set_page_config(page_title="Consolidado FEN 2026–2027", page_icon="🇵🇪", layout="wide")
@@ -157,8 +167,9 @@ def _conf(clave, defecto=None):
 # Si usas OneDrive sincronizado en la PC, pon aquí la ruta de esa carpeta, p. ej.:
 #   FEN_CARPETA_DATOS = "C:/Users/tu_usuario/OneDrive - Entidad/FEN 2026"
 CARPETA_DATOS = Path(str(_conf("FEN_CARPETA_DATOS", BASE))).expanduser()
-# Cada cuántos minutos se revisa si los Excel cambiaron.
-MINUTOS_REVISION = float(_conf("FEN_MINUTOS_REVISION", 2))
+# Hora a la que se espera que los Excel estén actualizados cada día (hora de Perú).
+HORA_ACTUALIZACION = str(_conf("FEN_HORA_ACTUALIZACION", "08:30"))
+LIMA = timezone(timedelta(hours=-5))  # Perú no tiene horario de verano
 # Enlaces compartidos de OneDrive/SharePoint (opcional; solo si la app corre en la nube).
 ENLACES = {"uir": _conf("FEN_URL_UIR"), "uat": _conf("FEN_URL_UAT"), "co": _conf("FEN_URL_COORD")}
 
@@ -215,15 +226,16 @@ def _descargar_onedrive_personal(url):
                 if not enlace:
                     errores.append("sin downloadUrl"); continue
                 f=requests.get(enlace,headers=NAVEGADOR,timeout=120)
-                if f.ok and _es_excel(f.content): return f.content
+                if f.ok and _es_excel(f.content): return f.content, r.json().get("lastModifiedDateTime")
                 errores.append(f"descarga {f.status_code}")
             except Exception as exc:
                 errores.append(str(exc)[:120])
     raise RuntimeError("OneDrive no entregó el archivo ("+"; ".join(errores[:6])+"). "
                        "Revisa que el enlace sea 'Cualquier persona con el vínculo puede ver'.")
 
-@st.cache_data(ttl=int(MINUTOS_REVISION*60), show_spinner=False)
-def descargar(url):
+@st.cache_data(show_spinner=False, max_entries=8)
+def descargar(url, corte):
+    """Descarga el Excel. 'corte' solo sirve para que se descargue una vez por cada lectura diaria."""
     url=url.strip()
     if "sharepoint.com" in url:   # OneDrive de trabajo / institucional
         u=url if "download=1" in url else url+("&" if "?" in url else "?")+"download=1"
@@ -232,31 +244,64 @@ def descargar(url):
         if not _es_excel(r.content):
             raise ValueError("El enlace no devolvió un Excel. Revisa que esté compartido como "
                              "'Cualquier persona con el vínculo puede ver'.")
-        return r.content
+        return r.content, r.headers.get("Last-Modified")
     return _descargar_onedrive_personal(url)
 
+def a_fecha(valor):
+    """Convierte la fecha que entrega OneDrive a hora de Lima."""
+    if not valor: return None
+    try:
+        f=datetime.fromisoformat(str(valor).replace("Z","+00:00"))
+    except ValueError:
+        try: f=parsedate_to_datetime(valor)
+        except Exception: return None
+    return f.astimezone(LIMA) if f.tzinfo else f.replace(tzinfo=LIMA)
+
+def corte_vigente(ahora=None):
+    """Lectura vigente: hoy a la HORA_ACTUALIZACION, o ayer si aún no llega esa hora."""
+    ahora=ahora or datetime.now(LIMA)
+    hh,mm=(int(x) for x in HORA_ACTUALIZACION.split(":"))
+    c=ahora.replace(hour=hh,minute=mm,second=0,microsecond=0)
+    return c if ahora>=c else c-timedelta(days=1)
+
 def resolver_origen():
-    """Devuelve (rutas, firma, descripción). La firma cambia cuando cambia algún Excel."""
-    if ENLACES["uir"] and ENLACES["uat"]:
-        destino=BASE/".datos_onedrive"; destino.mkdir(exist_ok=True)
-        rutas,firma={},[]
-        for clave,url in ENLACES.items():
-            if not url: rutas[clave]=None; continue
+    """Lee los Excel UNA vez por día (a la hora de corte) y guarda esa copia.
+    Durante el resto del día el dashboard usa esa copia, aunque alguien siga editando.
+    Devuelve (rutas, firma, descripción, fechas de modificación, corte)."""
+    corte=corte_vigente(); firma=corte.strftime("%Y%m%d_%H%M")
+    raiz=BASE/".datos_corte"; destino=raiz/firma
+    remoto=bool(ENLACES["uir"] and ENLACES["uat"])
+    origen="OneDrive (enlace compartido)" if remoto else f"Carpeta {CARPETA_DATOS}"
+    coord_repo=fichero("Coordenadas",["coordenadas_distritos.xlsx"],obligatorio=False)
+    indice=destino/"lectura.json"
+    if indice.exists():   # ya se leyó en este corte: usar la copia guardada
+        info=json.loads(indice.read_text(encoding="utf-8"))
+    else:
+        info={}
+        for clave in ("uir","uat","co"):
             try:
-                datos=descargar(url)
+                if remoto and ENLACES.get(clave):
+                    datos,modif=descargar(ENLACES[clave],firma); modif=a_fecha(modif)
+                elif remoto:
+                    continue
+                else:
+                    pat={"uir":(["DATOS-UIR.xlsx","EXCEL DS 164 EF(2).xlsx","EXCEL DS 164 EF.xlsx"],"DATOS-UIR*.xlsx"),
+                         "uat":(["DATOS-UAT.xlsx","datos_fen_2026(1).xlsx","datos_fen_2026.xlsx"],"DATOS-UAT*.xlsx")}.get(clave)
+                    if not pat: continue
+                    f=fichero(f"Excel {clave.upper()}",*pat)
+                    datos=f.read_bytes(); modif=datetime.fromtimestamp(f.stat().st_mtime,tz=LIMA)
             except Exception as exc:
-                st.error(f"No se pudo descargar el Excel '{clave}' desde OneDrive: {exc}"); st.stop()
-            p=destino/f"{clave}.xlsx"
-            if not p.exists() or p.read_bytes()!=datos: p.write_bytes(datos)
-            rutas[clave]=p; firma.append((clave,hashlib.sha1(datos).hexdigest()))
-        return rutas,tuple(firma),"OneDrive (enlace compartido)"
-    rutas={
-        "uir":fichero("Excel UIR",["DATOS-UIR.xlsx","EXCEL DS 164 EF(2).xlsx","EXCEL DS 164 EF.xlsx"],"DATOS-UIR*.xlsx"),
-        "uat":fichero("Excel UAT",["DATOS-UAT.xlsx","datos_fen_2026(1).xlsx","datos_fen_2026.xlsx"],"DATOS-UAT*.xlsx"),
-        "co":fichero("Coordenadas",["coordenadas_distritos.xlsx"],obligatorio=False),
-    }
-    firma=tuple((k,str(p),p.stat().st_mtime_ns,p.stat().st_size) for k,p in rutas.items() if p is not None)
-    return rutas,firma,f"Carpeta {CARPETA_DATOS}"
+                st.error(f"No se pudo leer el Excel '{clave.upper()}': {exc}"); st.stop()
+            destino.mkdir(parents=True,exist_ok=True)
+            (destino/f"{clave}.xlsx").write_bytes(datos)
+            info[clave]=modif.isoformat() if modif else None
+        indice.write_text(json.dumps(info),encoding="utf-8")
+        for viejo in raiz.iterdir():   # borrar lecturas de días anteriores
+            if viejo.is_dir() and viejo.name!=firma: shutil.rmtree(viejo,ignore_errors=True)
+    rutas={k:destino/f"{k}.xlsx" for k in info}
+    if "co" not in rutas: rutas["co"]=coord_repo
+    fechas={k:(datetime.fromisoformat(v) if v else None) for k,v in info.items()}
+    return rutas,firma,origen,fechas,corte
 
 def nombre_kit(x):
     n=norm(x)
@@ -332,7 +377,7 @@ def leer(f_uir,f_uat,f_av,f_co,firmas):
         coord=coord.drop_duplicates(NIVELES)
     return u,t,coord,tiene_av,sin_coincidencia
 
-RUTAS,FIRMA,ORIGEN=resolver_origen()
+RUTAS,FIRMA,ORIGEN,FECHAS,CORTE=resolver_origen()
 # La plantilla de avance UAT ya no se usa (UAT está al 100%); por eso f_av=None.
 f_uir,f_uat,f_av,f_co=RUTAS["uir"],RUTAS["uat"],None,RUTAS.get("co")
 # Reintentos: OneDrive o Excel pueden tener el archivo bloqueado unos segundos mientras sincronizan.
@@ -343,29 +388,20 @@ for intento in range(3):
     except Exception as exc:
         if intento==2:
             st.error("No se pudieron leer los Excel. Si alguien los está guardando o sincronizando, "
-                     "espera unos segundos y pulsa 'Actualizar ahora'.")
+                     "recarga la página en unos segundos.")
             st.exception(exc);st.stop()
         time.sleep(3)
 
-# ═════════════ ACTUALIZACIÓN AUTOMÁTICA ═════════════
-# Cada MINUTOS_REVISION se comprueba si algún Excel cambió; si cambió, se recarga
-# todo el dashboard conservando los filtros elegidos. Requiere Streamlit >= 1.37.
+# ═════════════ LECTURA DIARIA ═════════════
+# Cada minuto se comprueba (sin descargar nada) si ya llegó la hora de la siguiente
+# lectura. Cuando llega, el dashboard lee los Excel de nuevo y se recarga solo,
+# conservando los filtros elegidos. Requiere Streamlit >= 1.37.
 if hasattr(st,"fragment"):
-    @st.fragment(run_every=MINUTOS_REVISION*60)
-    def vigilar_cambios():
-        if resolver_origen()[1]!=FIRMA:
+    @st.fragment(run_every=60)
+    def esperar_siguiente_lectura():
+        if corte_vigente().strftime("%Y%m%d_%H%M")!=FIRMA:
             st.rerun()
-    vigilar_cambios()
-
-with st.sidebar:
-    st.markdown("**🔄 Datos**")
-    ultima=max((p.stat().st_mtime for p in RUTAS.values() if p is not None),default=None)
-    if ultima and "Carpeta" in ORIGEN:
-        st.caption("Última modificación de los Excel: "+datetime.fromtimestamp(ultima).strftime("%d/%m/%Y %H:%M"))
-    st.caption(f"Origen: {ORIGEN}")
-    st.caption(f"Se revisan cambios cada {MINUTOS_REVISION:g} min.")
-    if st.button("Actualizar ahora",use_container_width=True):
-        st.cache_data.clear();st.rerun()
+    esperar_siguiente_lectura()
 
 
 # DISEÑO EJECUTIVO: el estilo vive en el bloque TEMA VISUAL (arriba).
@@ -375,9 +411,26 @@ def graficar(fig,key):
     st.plotly_chart(fig,use_container_width=True,key=key)
 def tarjeta_vacia(msg): st.info(msg)
 
+def recuadro_actualizacion():
+    """Recuadro de la cabecera: hora de la lectura diaria y qué Excel se editó desde la anterior."""
+    anterior=CORTE-timedelta(days=1)
+    filas=[]
+    for clave,nombre in (("uir","UIR"),("uat","UAT")):
+        f=FECHAS.get(clave)
+        if f is None:
+            filas.append(f"{nombre} · sin fecha de edición"); continue
+        if f>anterior:
+            filas.append(f'{nombre} · editado {f:%d/%m %H:%M} <span class="ok">✓</span>')
+        else:
+            filas.append(f'{nombre} · sin cambios desde {f:%d/%m} <span class="pend">⚠</span>')
+    siguiente=CORTE+timedelta(days=1)
+    return (f"<b>🔄 Datos leídos: {CORTE:%d/%m/%Y} · {CORTE:%H:%M}</b><br>"+"<br>".join(filas)
+            +f"<br><span style='opacity:.75'>Próxima lectura: {siguiente:%d/%m} · {siguiente:%H:%M}</span>")
+
 hero("🌿 Dashboard ejecutivo | FEN 2026–2027",
      "Consolidado territorial de intervenciones agropecuarias y de descolmatación",
-     chips=["UIR · Descolmatación","UAT · Intervenciones agropecuarias","Cobertura nacional"])
+     chips=["UIR · Descolmatación","UAT · Intervenciones agropecuarias","Cobertura nacional"],
+     derecha=recuadro_actualizacion())
 
 seccion('01 · Selecciona una unidad para explorar sus intervenciones')
 st.caption('Selecciona UIR o UAT en el círculo o mediante los botones. El mapa y todos los indicadores se actualizarán según la unidad seleccionada.')
