@@ -11,6 +11,7 @@ import os
 import re
 import time
 import base64
+import io
 import hashlib
 import json
 import shutil
@@ -65,7 +66,7 @@ header[data-testid="stHeader"]{background:transparent}
   color:#D6F5E2;font-weight:600;padding:8px 12px;border-radius:12px;
   background:rgba(0,0,0,.16);border:1px solid rgba(255,255,255,.16)}
 .hero .upd b{color:#fff;font-weight:800}
-.hero .upd .ok{color:#86EFAC}.hero .upd .pend{color:#FDE68A}
+.hero .upd .ok{color:#86EFAC}.hero .upd .pend{color:#FDE68A}.hero .upd .err{color:#FCA5A5}
 @media (max-width:900px){.hero .upd{position:static;text-align:left;margin-top:14px;display:inline-block}}
 .hero .chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
 .hero .chip{padding:5px 12px;border-radius:999px;font-size:12px;font-weight:700;
@@ -264,21 +265,61 @@ def corte_vigente(ahora=None):
     c=ahora.replace(hour=hh,minute=mm,second=0,microsecond=0)
     return c if ahora>=c else c-timedelta(days=1)
 
+DIAS_RESPALDO = 7            # cuántas lecturas diarias se guardan como respaldo
+CAIDA_SOSPECHOSA = 0.5       # si el Excel trae menos de la mitad de filas que ayer, se considera dañado
+
+def revisar_excel(clave, datos):
+    """Comprueba que el Excel tenga la estructura esperada. Devuelve (n_filas, problema)."""
+    try:
+        if clave=="uir":
+            d=pd.read_excel(io.BytesIO(datos))
+            cols={norm(c) for c in d.columns}
+            faltan=[c.lower() for c in ("DEPARTAMENTO","PROVINCIA","DISTRITO","ESTADO") if c not in cols]
+            if faltan: return 0,"le faltan columnas ("+", ".join(faltan)+")"
+            n=int(d.dropna(how="all").shape[0])
+        elif clave=="uat":
+            a=pd.read_excel(io.BytesIO(datos),sheet_name="Hoja1",header=None)
+            h=next((i for i in range(len(a)) if a.shape[1]>1 and norm(a.iat[i,1])=="DEPARTAMENTO"),None)
+            if h is None: return 0,"no tiene la fila de encabezado DEPARTAMENTO"
+            n=int(a.iloc[h+1:][1].notna().sum())
+        else:
+            return 1,None
+    except Exception as exc:
+        return 0,f"está dañado o cambió de formato ({str(exc)[:70]})"
+    return (0,"está vacío") if n==0 else (n,None)
+
+def _leer_indice(carpeta):
+    try:
+        info=json.loads((carpeta/"lectura.json").read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if "fechas" not in info:   # formato de versiones anteriores
+        info={"fechas":info,"filas":{},"alertas":{},"origen":{}}
+    return info
+
+def respaldo_anterior(raiz, actual, clave):
+    """Última lectura buena guardada de ese Excel (de días anteriores)."""
+    for c in sorted((d for d in raiz.iterdir() if d.is_dir() and d.name<actual),reverse=True):
+        info=_leer_indice(c)
+        if info and (c/f"{clave}.xlsx").exists() and clave not in info.get("alertas",{}):
+            return c,info
+    return None,None
+
 def resolver_origen():
     """Lee los Excel UNA vez por día (a la hora de corte) y guarda esa copia.
-    Durante el resto del día el dashboard usa esa copia, aunque alguien siga editando.
-    Devuelve (rutas, firma, descripción, fechas de modificación, corte)."""
+    Si un Excel llega borrado, vacío o dañado, se sigue mostrando la última copia buena.
+    Devuelve (rutas, firma, descripción, fechas de modificación, corte, alertas)."""
     corte=corte_vigente(); firma=corte.strftime("%Y%m%d_%H%M")
     raiz=BASE/".datos_corte"; destino=raiz/firma
+    raiz.mkdir(exist_ok=True)
     remoto=bool(ENLACES["uir"] and ENLACES["uat"])
     origen="OneDrive (enlace compartido)" if remoto else f"Carpeta {CARPETA_DATOS}"
     coord_repo=fichero("Coordenadas",["coordenadas_distritos.xlsx"],obligatorio=False)
-    indice=destino/"lectura.json"
-    if indice.exists():   # ya se leyó en este corte: usar la copia guardada
-        info=json.loads(indice.read_text(encoding="utf-8"))
-    else:
-        info={}
+    info=_leer_indice(destino)
+    if info is None:
+        info={"fechas":{},"filas":{},"alertas":{},"origen":{}}
         for clave in ("uir","uat","co"):
+            datos=modif=problema=None
             try:
                 if remoto and ENLACES.get(clave):
                     datos,modif=descargar(ENLACES[clave],firma); modif=a_fecha(modif)
@@ -288,20 +329,40 @@ def resolver_origen():
                     pat={"uir":(["DATOS-UIR.xlsx","EXCEL DS 164 EF(2).xlsx","EXCEL DS 164 EF.xlsx"],"DATOS-UIR*.xlsx"),
                          "uat":(["DATOS-UAT.xlsx","datos_fen_2026(1).xlsx","datos_fen_2026.xlsx"],"DATOS-UAT*.xlsx")}.get(clave)
                     if not pat: continue
-                    f=fichero(f"Excel {clave.upper()}",*pat)
+                    f=fichero(f"Excel {clave.upper()}",*pat,obligatorio=False)
+                    if f is None: raise FileNotFoundError("no se encontró el archivo")
                     datos=f.read_bytes(); modif=datetime.fromtimestamp(f.stat().st_mtime,tz=LIMA)
             except Exception as exc:
-                st.error(f"No se pudo leer el Excel '{clave.upper()}': {exc}"); st.stop()
+                problema=f"no se pudo leer ({str(exc)[:90]})"
+            n=0
+            if problema is None:
+                n,problema=revisar_excel(clave,datos)
+            c_prev,i_prev=respaldo_anterior(raiz,firma,clave)
+            n_prev=(i_prev or {}).get("filas",{}).get(clave)
+            if problema is None and n_prev and n<n_prev*CAIDA_SOSPECHOSA:
+                problema=f"tiene {n:,} filas y ayer tenía {n_prev:,}; parece borrado en parte"
             destino.mkdir(parents=True,exist_ok=True)
+            if problema:
+                if c_prev is None:
+                    st.error(f"El Excel {clave.upper()} {problema} y no hay respaldo anterior. "
+                             "Restáuralo desde el historial de versiones de OneDrive."); st.stop()
+                datos=(c_prev/f"{clave}.xlsx").read_bytes()
+                info["alertas"][clave]=problema
+                info["origen"][clave]=c_prev.name
+                fp=i_prev["fechas"].get(clave); modif=datetime.fromisoformat(fp) if fp else None
+                n=n_prev or 0
             (destino/f"{clave}.xlsx").write_bytes(datos)
-            info[clave]=modif.isoformat() if modif else None
-        indice.write_text(json.dumps(info),encoding="utf-8")
-        for viejo in raiz.iterdir():   # borrar lecturas de días anteriores
-            if viejo.is_dir() and viejo.name!=firma: shutil.rmtree(viejo,ignore_errors=True)
-    rutas={k:destino/f"{k}.xlsx" for k in info}
+            info["fechas"][clave]=modif.isoformat() if modif else None
+            info["filas"][clave]=n
+        (destino/"lectura.json").write_text(json.dumps(info),encoding="utf-8")
+        carpetas=sorted((d for d in raiz.iterdir() if d.is_dir()),reverse=True)
+        for viejo in carpetas[DIAS_RESPALDO:]:   # se conservan las últimas lecturas como respaldo
+            shutil.rmtree(viejo,ignore_errors=True)
+    rutas={k:destino/f"{k}.xlsx" for k in info["fechas"]}
     if "co" not in rutas: rutas["co"]=coord_repo
-    fechas={k:(datetime.fromisoformat(v) if v else None) for k,v in info.items()}
-    return rutas,firma,origen,fechas,corte
+    fechas={k:(datetime.fromisoformat(v) if v else None) for k,v in info["fechas"].items()}
+    alertas={k:(msg,info["origen"].get(k,"")) for k,msg in info["alertas"].items()}
+    return rutas,firma,origen,fechas,corte,alertas
 
 def nombre_kit(x):
     n=norm(x)
@@ -377,7 +438,7 @@ def leer(f_uir,f_uat,f_av,f_co,firmas):
         coord=coord.drop_duplicates(NIVELES)
     return u,t,coord,tiene_av,sin_coincidencia
 
-RUTAS,FIRMA,ORIGEN,FECHAS,CORTE=resolver_origen()
+RUTAS,FIRMA,ORIGEN,FECHAS,CORTE,ALERTAS=resolver_origen()
 # La plantilla de avance UAT ya no se usa (UAT está al 100%); por eso f_av=None.
 f_uir,f_uat,f_av,f_co=RUTAS["uir"],RUTAS["uat"],None,RUTAS.get("co")
 # Reintentos: OneDrive o Excel pueden tener el archivo bloqueado unos segundos mientras sincronizan.
@@ -417,6 +478,11 @@ def recuadro_actualizacion():
     filas=[]
     for clave,nombre in (("uir","UIR"),("uat","UAT")):
         f=FECHAS.get(clave)
+        if clave in ALERTAS:
+            msg,carpeta=ALERTAS[clave]
+            dia=f"{carpeta[6:8]}/{carpeta[4:6]}" if len(carpeta)>=8 else "un día anterior"
+            filas.append(f'{nombre} · <span class="err">⛔ con problemas · datos del {dia}</span>')
+            continue
         if f is None:
             filas.append(f"{nombre} · sin fecha de edición"); continue
         if f>anterior:
@@ -431,6 +497,9 @@ hero("🌿 Dashboard ejecutivo | FEN 2026–2027",
      "Consolidado territorial de intervenciones agropecuarias y de descolmatación",
      chips=["UIR · Descolmatación","UAT · Intervenciones agropecuarias","Cobertura nacional"],
      derecha=recuadro_actualizacion())
+for _clave,(_msg,_) in ALERTAS.items():
+    st.warning(f"⚠️ El Excel {_clave.upper()} {_msg}. Se está mostrando la última copia buena. "
+               "Para recuperarlo: en OneDrive, clic derecho sobre el archivo → Historial de versiones → Restaurar.")
 
 seccion('01 · Selecciona una unidad para explorar sus intervenciones')
 st.caption('Selecciona UIR o UAT en el círculo o mediante los botones. El mapa y todos los indicadores se actualizarán según la unidad seleccionada.')
