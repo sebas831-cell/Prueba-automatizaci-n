@@ -175,22 +175,65 @@ def fichero(nombre,alternativas,patron=None,obligatorio=True):
     st.error(f"Falta {nombre}. Se buscó en {CARPETA_DATOS}: {', '.join(alternativas)}")
     st.stop()
 
-def url_descarga(url):
-    """Convierte un enlace compartido de OneDrive/SharePoint en un enlace de descarga directa."""
-    url=url.strip()
-    if "sharepoint.com" in url:
-        return url if "download=1" in url else url+("&" if "?" in url else "?")+"download=1"
-    cod=base64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
-    return f"https://api.onedrive.com/v1.0/shares/u!{cod}/root/content"
+NAVEGADOR={"User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"}
+APPID_ONEDRIVE_WEB="5cbed6ac-a083-4e14-b191-b4ba07653de2"  # app pública de OneDrive web (visitantes sin sesión)
+
+def _cod_share(url):
+    return "u!"+base64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def token_invitado():
+    """Token anónimo que OneDrive web usa para abrir enlaces 'Cualquier persona con el vínculo'."""
+    r=requests.post("https://api-badgerp.svc.ms/v1.0/token",json={"appId":APPID_ONEDRIVE_WEB},
+                    headers={**NAVEGADOR,"Content-Type":"application/json"},timeout=30,allow_redirects=False)
+    r.raise_for_status()
+    return r.json()["token"]
+
+def _es_excel(contenido):
+    return contenido[:2]==b"PK"
+
+def _descargar_onedrive_personal(url):
+    """Enlaces de OneDrive personal (1drv.ms / onedrive.live.com), formato nuevo y antiguo."""
+    errores=[]
+    base=url.split("?")[0]
+    candidatos=list(dict.fromkeys([url,base]))      # con y sin el '?e=...'
+    try:
+        tok=token_invitado()
+    except Exception as exc:
+        tok=None; errores.append(f"token: {exc}")
+    cab={**NAVEGADOR,"Prefer":"autoredeem"}
+    if tok: cab["Authorization"]=f"Badger {tok}"
+    for u in candidatos:
+        cod=_cod_share(u)
+        for api in ("https://my.microsoftpersonalcontent.com/_api/v2.0/shares/{}/driveitem",
+                    "https://api.onedrive.com/v1.0/shares/{}/driveItem"):
+            try:
+                r=requests.get(api.format(cod),headers=cab,timeout=60)
+                if r.status_code!=200:
+                    errores.append(f"{r.status_code} en {api.split('/')[2]}"); continue
+                enlace=r.json().get("@content.downloadUrl")
+                if not enlace:
+                    errores.append("sin downloadUrl"); continue
+                f=requests.get(enlace,headers=NAVEGADOR,timeout=120)
+                if f.ok and _es_excel(f.content): return f.content
+                errores.append(f"descarga {f.status_code}")
+            except Exception as exc:
+                errores.append(str(exc)[:120])
+    raise RuntimeError("OneDrive no entregó el archivo ("+"; ".join(errores[:6])+"). "
+                       "Revisa que el enlace sea 'Cualquier persona con el vínculo puede ver'.")
 
 @st.cache_data(ttl=int(MINUTOS_REVISION*60), show_spinner=False)
 def descargar(url):
-    r=requests.get(url_descarga(url),timeout=60,allow_redirects=True)
-    r.raise_for_status()
-    if not r.content.startswith(b"PK"):
-        raise ValueError("El enlace no devolvió un Excel. Revisa que el enlace esté compartido como "
-                         "'Cualquier persona con el vínculo puede ver'.")
-    return r.content
+    url=url.strip()
+    if "sharepoint.com" in url:   # OneDrive de trabajo / institucional
+        u=url if "download=1" in url else url+("&" if "?" in url else "?")+"download=1"
+        r=requests.get(u,headers=NAVEGADOR,timeout=60,allow_redirects=True)
+        r.raise_for_status()
+        if not _es_excel(r.content):
+            raise ValueError("El enlace no devolvió un Excel. Revisa que esté compartido como "
+                             "'Cualquier persona con el vínculo puede ver'.")
+        return r.content
+    return _descargar_onedrive_personal(url)
 
 def resolver_origen():
     """Devuelve (rutas, firma, descripción). La firma cambia cuando cambia algún Excel."""
